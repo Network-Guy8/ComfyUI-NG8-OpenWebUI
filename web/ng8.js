@@ -68,6 +68,28 @@ app.registerExtension({
                     selectOptions(this,json);
                 } catch { alert("Unable to open the model and skill list. Check the ComfyUI server."); }
             },{serialize:false});
+            const durationLabel = document.createElement("div");
+            durationLabel.textContent = "Duration: Waiting for execution";
+            durationLabel.style.cssText =
+                "width:100%;height:26px;line-height:26px;" +
+                "background:#181a20;color:#aab2bd;" +
+                "font:bold 13px monospace;padding:5px 8px;" +
+                "box-sizing:border-box;border-radius:4px;";
+
+            this.ng8Duration = durationLabel;
+
+            this.addDOMWidget(
+                "ng8_duration",
+                "text",
+                durationLabel,
+                {
+                    serialize:false,
+                    hideOnZoom:true,
+                    getMinHeight:()=>26,
+                    getMaxHeight:()=>26
+                }
+            );
+
             const area = document.createElement("textarea");
             area.readOnly = true;
             area.placeholder = "Enhanced prompt preview";
@@ -80,6 +102,45 @@ app.registerExtension({
         type.prototype.onExecuted = function(msg) {
             executed?.apply(this,arguments);
             if (this.ng8Area) this.ng8Area.value = msg.ng8_preview?.[0] || "";
+
+            if (this.ng8Duration) {
+                try {
+                    const stats = JSON.parse(msg.ng8_stats?.[0] || "{}");
+                    const seconds = stats.duration_seconds;
+                    const source = stats.duration_source;
+
+                    const labels = {
+                        prompt: "Prompt",
+                        manual: "Manual",
+                        timeline: "Timeline",
+                        default: "Default"
+                    };
+
+                    const colors = {
+                        prompt: "#78e08f",
+                        manual: "#82bfff",
+                        timeline: "#f6c85f",
+                        default: "#aab2bd"
+                    };
+
+                    if (seconds != null) {
+                        this.ng8Duration.textContent =
+                            `Duration: ${seconds}s [${labels[source] || source}]`;
+
+                        this.ng8Duration.style.color =
+                            colors[source] || "#eeeeee";
+                    } else {
+                        this.ng8Duration.textContent =
+                            "Duration: No duration data";
+                        this.ng8Duration.style.color = "#aab2bd";
+                    }
+                } catch {
+                    this.ng8Duration.textContent = "Duration: Unavailable";
+                    this.ng8Duration.style.color = "#aab2bd";
+                }
+
+                this.setDirtyCanvas(true, true);
+            }
         };
     }
 });

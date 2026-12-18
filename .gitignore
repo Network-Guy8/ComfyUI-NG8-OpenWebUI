@@ -3,3 +3,6 @@ __pycache__/
 .env*
 settings.json
 *.bak
+*.bak-*
+*.bak.*
+*.backup

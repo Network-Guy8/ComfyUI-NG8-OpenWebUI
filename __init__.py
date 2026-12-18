@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import re
 import time
 from urllib import request, error, parse
 
@@ -82,11 +83,61 @@ def picture(tensor):
     return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
 
 
+_SEC = r"(\d{1,5}(?:\.\d+)?)\s*-?\s*(?:s|secs?|seconds?)\b"
+
+_TOTAL = re.compile(
+    r"\b(?:total\s+)?(?:duration|(?:video|clip|animation)\s+length|runtime)"
+    r"\s*(?:is|of|[:=])?\s*" + _SEC +
+    r"|\b(?:video|clip|animation)\s+(?:lasts?|runs?|is)\s+(?:for\s+)?" + _SEC +
+    r"|(?<![\w.])" + _SEC + r"\s+(?:video|clip|animation)\b"
+    r"|(?:^|[!?;\n]|\.(?!\d))\s*" + _SEC + r"(?=\s*(?:[.!?;]|$))",
+    re.I | re.M
+)
+
+_RANGE = re.compile(
+    r"(?<![\w.])(\d{1,5}(?:\.\d+)?)\s*s?\s*[-\u2013\u2014]\s*" + _SEC,
+    re.I
+)
+
+
+def resolve_duration(prompt, manual):
+    """Resolve duration in seconds from explicit text or a timeline."""
+    totals = {
+        float(next(g for g in match.groups() if g))
+        for match in _TOTAL.finditer(prompt)
+    }
+
+    source = "prompt"
+
+    if not totals:
+        end = 0.0
+
+        for start, stop in _RANGE.findall(prompt):
+            if float(start) != end or float(stop) <= end:
+                break
+            end = float(stop)
+        else:
+            if end:
+                totals.add(end)
+                source = "timeline"
+
+    if len(totals) == 1:
+        value = totals.pop()
+
+        if value > 0:
+            return float(value), source
+
+    if manual is not None:
+        return float(manual), "manual"
+
+    return 4.0, "default"
+
+
 class NG8OpenWebUI:
     CATEGORY = "NG8/Open WebUI"
     FUNCTION = "enhance"
-    RETURN_TYPES = ("STRING", "STRING", "STRING")
-    RETURN_NAMES = ("enhanced_prompt", "original_prompt", "statistics")
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "FLOAT")
+    RETURN_NAMES = ("enhanced_prompt", "original_prompt", "statistics", "duration")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -102,7 +153,14 @@ class NG8OpenWebUI:
             "timeout": ("INT", {"default": 180, "min": 1, "max": 3600}),
             "bypass": ("BOOLEAN", {"default": False}),
             "cache": ("BOOLEAN", {"default": True})
-        }, "optional": {"images": ("IMAGE",)}}
+        }, "optional": {
+            "images": ("IMAGE",),
+            "duration": ("FLOAT", {
+                "forceInput": True,
+                "min": 1,
+                "tooltip": "Manual duration in seconds. Explicit prompt duration overrides this value."
+            })
+        }}
 
     @classmethod
     def IS_CHANGED(cls, cache=True, bypass=False, **kwargs):
@@ -110,10 +168,24 @@ class NG8OpenWebUI:
 
     def enhance(self, server_override, model, skills, system_prompt, user_prompt,
                 temperature, thinking, max_tokens, timeout, bypass, cache,
-                images=None):
+                images=None, duration=None):
+
+        seconds, duration_source = resolve_duration(user_prompt, duration)
+
         def finish(text, stats):
-            return {"ui": {"ng8_preview": [text], "ng8_stats": [stats]},
-                    "result": (text, user_prompt, stats)}
+            if duration_source != "default":
+                info = {"status": stats} if bypass else json.loads(stats)
+                info["duration_seconds"] = seconds
+                info["duration_source"] = duration_source
+                stats = json.dumps(info)
+
+            return {
+                "ui": {
+                    "ng8_preview": [text],
+                    "ng8_stats": [stats]
+                },
+                "result": (text, user_prompt, stats, seconds)
+            }
         if bypass:
             return finish(user_prompt, "Bypassed")
         base = endpoint(server_override)
@@ -121,6 +193,16 @@ class NG8OpenWebUI:
             raise ValueError("Choose a model using Refresh / select or enter a model ID.")
         start = time.monotonic()
         messages = []
+
+        if duration is not None:
+            system_prompt = system_prompt.rstrip() + (
+                f"\nThe total video duration is {seconds:g} seconds. "
+                "Ensure all described actions fit within this duration. "
+                "Preserve explicitly supplied timestamps, action sequences, "
+                "audio instructions, sound effects and directional cues. "
+                "Do not extend the requested duration."
+            )
+
         if system_prompt.strip():
             messages.append({"role": "system", "content": system_prompt})
         content = user_prompt

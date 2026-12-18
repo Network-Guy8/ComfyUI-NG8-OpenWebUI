@@ -1,8 +1,8 @@
 
 [project]
 name = "ng8-openwebui"
-version = "1.0.0"
-description = "Prompt enhancement with Open WebUI models, skills and optional image batches."
+version = "1.1.0"
+description = "Open WebUI prompt enhancement with skills, image references and automatic video duration detection."
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dependencies = []

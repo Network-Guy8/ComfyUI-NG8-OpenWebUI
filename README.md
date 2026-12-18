@@ -14,9 +14,92 @@ Leave server_override empty for sharing. An explicit override is saved in the wo
 
 Restart and refresh the browser. Add NG8 → Open WebUI → NG8 Open WebUI. Click Refresh / select model and skills. Pick a model explicitly and check any number of skills. Apply. You can also type model and comma-separated skill IDs directly. If you change servers, refresh the list and clear stale selections. The list refreshes only on click.
 
-Enter your system prompt and user prompt. Connect enhanced_prompt to the downstream text encoder. The other outputs are original_prompt and statistics (JSON, elapsed seconds, optional server usage including duration fields in nanoseconds). Execution requires a connected downstream output such as a text display. Preview displays the returned prompt. Bypass returns the original prompt without requesting a completion. Cache uses ComfyUI input caching. Disable it to force a fresh completion after remote skill edits. Refreshing the catalog alone does not invalidate a cached result.
+Enter your system prompt and user prompt. Connect enhanced_prompt to the downstream text encoder. Additional outputs include original_prompt, duration and statistics (JSON, elapsed seconds, optional server usage including duration fields in nanoseconds). Execution requires a connected downstream output such as a text display. Preview displays the returned prompt. Bypass returns the original prompt without requesting a completion. Cache uses ComfyUI input caching. Disable it to force a fresh completion after remote skill edits. Refreshing the catalog alone does not invalidate a cached result.
 
 Optional images are sent as ordered PNGs. Connect one image or a batch to `images`. The node sends each frame in batch order. Leave it disconnected for text only. Use the system prompt to define each image’s role. No automatic resizing. Thinking and max_tokens are sent as request parameters and provider support can vary. Timeout applies to network operations. Truncated responses flagged by the server raise an error.
+
+## Automatic video duration
+
+Available starting with v1.1.0.
+
+NG8 Open WebUI automatically extracts video duration from the original user prompt and passes the resolved duration to downstream video generation nodes.
+
+Duration detection runs locally in Python without additional language model requests.
+
+### Inputs and outputs
+
+| Name | Direction | Type | Purpose |
+|---|---|---|---|
+| duration | Optional input | FLOAT | Existing manual duration control |
+| duration | Output | FLOAT | Resolved duration in seconds |
+
+Existing output positions are preserved.
+
+### Duration priority
+
+1. Explicit total duration in the original user prompt.
+2. Final endpoint of a continuous timestamp sequence beginning at zero.
+3. Connected manual duration input.
+4. Default duration of 4.0 seconds.
+
+Fractional durations are supported without integer rounding.
+
+### Examples
+
+| Manual | User prompt | Output |
+|---|---|---|
+| 4.0 | A dog runs across a field. 6 seconds. | 6.0 |
+| 4.0 | Create an 8-second video. | 8.0 |
+| 4.0 | Duration: 5.5s | 5.5 |
+| 4.0 | 0.0-2.0s: Smile. 2.0-5.5s: Laugh. | 5.5 |
+| 4.0 | He pauses for 2 seconds. | 4.0 |
+| 6.0 | A dog runs across a field. | 6.0 |
+
+Conflicting explicit durations fall back to the manual input or default.
+
+### Workflow integration
+
+Connect an existing FLOAT duration control to the optional duration input.
+
+Connect the duration output to your existing duration calculation or frame-count node.
+
+Connect enhanced_prompt to the appropriate text encoder.
+
+Existing FPS calculations and model-specific frame calculations remain unchanged.
+
+When the manual duration input is connected, the resolved duration is also supplied to the language model to help keep requested actions within the available video length.
+
+Duration detection remains available when prompt enhancement is bypassed.
+
+### Duration indicator
+
+The node displays the resolved duration and its source after execution.
+
+| Color | Source |
+|---|---|
+| Green | Explicit prompt duration |
+| Blue | Manual duration |
+| Yellow | Timestamp timeline |
+| Gray | Default or unavailable |
+
+### Statistics
+
+The statistics output includes the following fields when a duration source is available:
+
+- duration_seconds: Resolved video length in seconds.
+- duration_source: Prompt, manual or timeline.
+
+The existing seconds field represents request processing time.
+
+### Audio preservation
+
+Duration-aware enhancement includes additional instructions to preserve explicit timestamps, action sequences, audio instructions, sound effects and directional cues.
+
+### Updating
+
+Restart ComfyUI and hard-refresh the browser after updating.
+
+Existing workflows can continue using the original outputs without connecting the optional duration input.
 
 ## Example prompts
 
