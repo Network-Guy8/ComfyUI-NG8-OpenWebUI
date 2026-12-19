@@ -116,3 +116,62 @@ Suggested skills are ng8-minimax-h3, ng8-video and ng8-characters. Camera defaul
 ## Smoke test
 
 Use a text display before connecting an expensive workflow. Test bypass, then a short text request, then two distinct stills with a request to describe each in order. Verify that a saved workflow with blank override has no connection details. For removal, remove the startup call and node folder, revoke the key and remove the local settings file.
+
+
+## MiniMax H3 temporal generation in v1.2.0
+
+The three new outputs follow the original four. Existing workflows can continue using `enhanced_prompt`. For [MiniMax H3 Long Generation](https://github.com/mo-akkakk/ComfyUI-MiniMaxH3-TemporalWindow-SpatialTiles), connect the outputs below.
+
+| NG8 output | Destination |
+|---|---|
+| `global_prompt` | Image to Video → `prompt` |
+| `prompt_schedule` | Long Generation → `prompt_schedule` |
+| `window_frames` | Long Generation → `window_frames` |
+| `duration` | Total frame calculation |
+| `enhanced_prompt` | Optional preview before automatic retiming |
+
+Route CLIP through Long Generation into Image to Video. Use the Long Generation model output for sampling. Feeding the full enhanced text into both prompt inputs can repeat the story in each window.
+
+### Window settings
+
+NG8 assumes 24 fps, prefix mode with 39 carried frames, `skip_tail` enabled and `short_final_window` disabled. It cannot inspect downstream settings. Changing them can affect timing. Enable `continuous_shot` for an uninterrupted take.
+
+Connect duration to input `a` of a Math Expression node. Send the integer result to the Image to Video length input.
+
+    max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17
+
+| Control | Default | Behavior |
+|---|---|---|
+| `auto_window` | On | Chooses the smallest window that achieves the minimum window count under the cap. |
+| `max_window_frames` | 192 | Limits both modes. Choose a value tested at your resolution. |
+| `window_frames` | 124 | Manual size when automatic sizing is off. |
+
+Both frame controls accept 73 through 362 in steps of 17. The cap applies to each window. The node does not measure available VRAM.
+
+| Duration | Total frames | Automatic size at cap 192 | Windows |
+|---|---|---|---|
+| 8s | 192 | 192 | 1 |
+| 10s | 243 | 158 | 2 |
+| 20s | 481 | 175 | 4 |
+| 30s | 736 | 192 | 5 |
+
+### Test the timeline
+
+Enable bypass to test the splitter locally with this prompt.
+
+    Duration: 10 seconds
+    [Shot 1] Locked wide shot of a sunlit studio. A potter sits beside a spinning wheel.
+    0s: The potter centers a lump of clay.
+    3s: Both thumbs press into the center.
+    6.6s: The potter draws the clay upward into a narrow vase.
+    8.3s: The potter lifts both hands away as the vase rotates.
+    overall_soundscape: A quiet motor and wet clay.
+    non_diegetic_music: N/A
+
+Keep enduring visual details above the cues. Use one action per line with absolute times such as `3s: Lift the lid.` or `[3s-5s] Lift the lid.` Supply total duration explicitly when using start times alone.
+
+For **one window**, global_prompt contains the complete scene and timeline. The schedule output is empty. For **multiple windows**, global_prompt carries the scene and audio while prompt_schedule carries the actions. Explicit user cues take priority over generated cues.
+
+With enhancement enabled and no explicit timestamps, NG8 supplies timing cues to the model for multi-window jobs and retimes the returned actions. If the model returns fewer timed lines than windows, add actions or supply an explicit schedule. Bypass skips the model and cannot invent actions.
+
+Check the console for `[NG8 Temporal]` and the effective schedule, or attach text displays to both split outputs. Restart ComfyUI and refresh the browser after upgrading.
