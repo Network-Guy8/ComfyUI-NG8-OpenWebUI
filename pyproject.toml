@@ -1,8 +1,8 @@
 
 [project]
 name = "ng8-openwebui"
-version = "1.1.0"
-description = "Open WebUI prompt enhancement with skills, image references and automatic video duration detection."
+version = "1.2.0"
+description = "Open WebUI prompt enhancement with skills, image references, automatic duration detection and frame-aware MiniMax H3 scheduling."
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dependencies = []
