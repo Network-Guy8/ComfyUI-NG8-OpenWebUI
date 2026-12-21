@@ -146,7 +146,7 @@ def split_h3_prompt(text):
 
     header = re.compile(
         r"^(?:integrated_multimodal_description|overall_soundscape|"
-        r"non[-_]diegetic_music|audio|visual identity)\s*:",
+        r"non[-_]diegetic_music|sound_effects|audio|visual identity)\s*:",
         re.I
     )
 
@@ -221,11 +221,303 @@ def split_h3_prompt(text):
     return global_prompt, prompt_schedule
 
 
+
+def _ng8_heights(text,count):
+    import re
+    import unicodedata
+    block=re.compile(r"(?is)\[References\](.*?)\[/References\]")
+    chunks=block.findall(text)
+    clean=block.sub("",text).strip()
+    if re.search(r"(?i)\[/?References\]",clean):
+        raise ValueError("NG8 incomplete reference block. Retry without cache.")
+    if not chunks:
+        print("[NG8] No reference block. Keeping prompt.")
+        return text,{}
+    if not clean: raise ValueError("NG8 received references without a video prompt.")
+    num=r"(?:\d{1,5}(?:[.,]\d{1,4})?)"
+    unit=r"(?:mm|cm|m|meters?|metres?|centimeters?|centimetres?|inches|inch|in|ft|feet|foot|['\"])"
+    one=num+r"\s*"+unit
+    size=re.compile(r"(?:approx(?:imately)?\.?\s*|[~\u2248]\s*)?"+one+
+        r"(?:\s*"+num+r"\s*(?:inches|inch|in|\"))?(?:\s*(?:\(\s*"+one+r"\s*\)|/\s*"+one+r"))?(?:\s+tall)?(?:\s*\(approx\.?\))?\.?",re.I)
+    idx=re.compile(r"^(?:[\[<]?\s*(?:picture|image|ref(?:erence)?)\s*#?\s*(\d{1,3})\s*[\]>]?|(\d{1,3})(?=\s*\|))(?=\s|[|:=-]|$)",re.I)
+    seen={}
+    def skip(row):
+        print("[NG8] Skipped reference row:",ascii(row[:160]))
+    for chunk in chunks:
+        for rawrow in chunk.splitlines():
+            row=unicodedata.normalize("NFKC",rawrow)
+            row=re.sub(r"[\u2018\u2019\u2032]","'",row)
+            row=re.sub(r'[\u201c\u201d\u2033]','"',row)
+            row=re.sub(r"[\u2013\u2014]","-",row)
+            row=re.sub(r"[*\x60\\]","",row).strip(" \t|")
+            row=re.sub(r"^(?:[-+\u2022]|\d+[.)])\s+","",row)
+            if not row or re.fullmatch(r"[-: |]+",row): continue
+            m=idx.match(row)
+            if not m:
+                skip(rawrow)
+                continue
+            n=int(m[1] or m[2])
+            body=row[m.end():].strip(" \t|:=-")
+            if not 1<=n<=count or re.search(r"(?i)\b(?:picture|image)\s*#?\s*\d",body):
+                skip(rawrow)
+                continue
+            parts=re.split(r"\s*(?:\||:|=)\s*|\s+-\s+|,\s+",body)
+            value=parts[-1].strip()
+            if re.match(r"(?i)^(?:weight|width|length|age)\b",parts[-2].strip() if len(parts)>1 else ""):
+                skip(rawrow)
+                continue
+            value=re.sub(r"(?i)^(?:(?:physical|standing)\s+)?(?:height|size reference)\s+","",value)
+            if value.lower() in {"n/a","unknown","none","not specified"}: continue
+            if not size.fullmatch(value) or float(re.search(num,value)[0].replace(",","."))<=0:
+                skip(rawrow)
+                continue
+            seen.setdefault(n,set()).add(value)
+    result={}
+    for n in range(1,count+1):
+        vals=seen.get(n,set())
+        if len(vals)==1: result[n]=next(iter(vals))
+        msg="conflicting heights, omitted" if len(vals)>1 else "no readable height"
+        print(f"[NG8] Picture {n} height: {result.get(n,msg)}")
+    return clean,result
+
+
+def _ng8_height_block(scene,schedule,values,original):
+    import re
+    aliases={int(i):name for i,name in re.findall(r"(?im)^[ \t]*Image[ \t]+(\d+)[ \t]+is[ \t]+([\w-]+)[ \t]*\.?[ \t]*$",original)}
+    rows=[]
+    for n,v in sorted(values.items()):
+        tag=f"<Picture {n}>"
+        if tag not in schedule: continue
+        name=aliases.get(n,"")
+        rows.append(f"{tag} | {name} | {v}")
+    if not rows: return scene
+    return scene.rstrip()+"\n\n[References]\n"+"\n".join(rows)+"\n[/References]"
+
+
+def _ng8_group_shots(schedule, labels, original):
+    import re
+    labels=list(labels)
+    # Keep the existing parser for all other input formats.
+    try:
+        baseline=_ng8_original_groups("",labels,original).splitlines()
+    except ValueError:
+        return _ng8_original_groups(schedule,labels,original)
+    refs=re.findall(r"(?im)^\s*Image\s+(\d+)\s+is\s+([\w-]+)\s*\.?\s*$",original)
+    try:
+        enhanced=_ng8_original_groups(schedule,labels,"").splitlines()
+    except ValueError:
+        print("[NG8] Unusable shot numbering. Keeping original actions.")
+        return "\n".join(baseline)
+
+    def name_pattern(name):
+        return r"(?<!\w)"+re.escape(name)+r"(?!\w)"
+
+    def check(body,source):
+        tags=re.findall(r"<Picture\s+(\d+)>",body,re.I)
+        expected={n for n,name in refs if re.search(name_pattern(name),source,re.I)}
+        if re.search(r"<\s*pic",re.sub(r"<Picture\s+\d+>","",body,flags=re.I),re.I):
+            return "malformed picture reference"
+        if set(tags)-expected or re.search(r"\[Shot|overall_soundscape:|non_diegetic_music:",body,re.I):
+            return "unexpected reference or field"
+        for number,name in refs:
+            pat=name_pattern(name)
+            if bool(re.search(pat,body,re.I)) != (number in expected):
+                return "cast mismatch"
+            if any(n!=number for n in re.findall(pat+r"\s*<Picture\s+(\d+)>",body,re.I)):
+                return "swapped reference"
+        if len(expected)==1 and re.search(r"\balone\b",source,re.I) and not re.search(r"\b(alone|solo|only|sole)\b",body,re.I):
+            return "solo instruction lost"
+        for pattern in (r"\bwav(?:e[sd]?|ing)\b",r"\bhigh[- ]?five\b",r"\bsmil(?:e[sd]?|ing)\b",r"\b(?:crouch\w*|squat\w*|kneel\w*)\b",r"\bright\b",r"\bleft\b"):
+            if re.search(pattern,source,re.I) and not re.search(pattern,body,re.I):
+                return "action or direction missing"
+        return ""
+
+    output=[]
+    for i,(label,base,new) in enumerate(zip(labels,baseline,enhanced),1):
+        prefix=f"{label} [Shot {i}] "
+        body=new[len(prefix):]
+        reason=check(body,base[len(prefix):])
+        if reason:
+            print(f"[NG8] Shot {i}: original action ({reason})")
+            output.append(base)
+            continue
+        body=re.sub(r"\s*<Picture\s+\d+>","",body,flags=re.I)
+        for number,name in refs:
+            body=re.sub(name_pattern(name),lambda m:name,body,flags=re.I)
+            body=re.sub(name_pattern(name),lambda m:name+" <Picture "+number+">",body,count=1)
+        print(f"[NG8] Shot {i}: enhanced action retained")
+        output.append(prefix+body.strip())
+    return "\n".join(output)
+
+
+def _ng8_original_groups(schedule, labels, original):
+    import re
+    labels=list(labels)
+    groups=[]
+    # Explicit prose paragraphs are authoritative when they cover all three shots.
+    parts=re.findall(r"(?im)^\s*(first|next|finally)\s*[:,]\s*([^\n]+)",original)
+    refs=re.findall(r"(?im)^\s*Image\s+(\d+)\s+is\s+([\w-]+)\s*\.?\s*$",original)
+    if len(labels)==3 and [p.lower() for p,_ in parts]==["first","next","finally"] and len(refs)==2:
+        names=[name for _,name in refs]
+        if len(set(names))==2 and all(re.search(r"\b"+re.escape(names[i])+r"\b",parts[i][1],re.I) for i in range(2)) and re.match(r"both\b",parts[2][1],re.I):
+            groups=[a.strip() for _,a in parts]
+            groups[2]=re.sub(r"^both\b"," and ".join(names),groups[2],flags=re.I)
+            for i,line in enumerate(groups):
+                for number,name in refs:
+                    line=re.sub(r"\b"+re.escape(name)+r"\b(?!\s*<Picture)",name+" <Picture "+number+">",line,count=1,flags=re.I)
+                groups[i]=line
+
+    if not groups:
+        for row in schedule.splitlines():
+            body=re.sub(r"^\s*(?:\d+(?:\.\d+)?s\s*:|\[[^]]+s\]\s*:?)\s*","",row,flags=re.I)
+            m=re.match(r"\[Shot(?:ly)?\s+(\d+)\]\s*",body,re.I)
+            if m:
+                k=int(m[1])
+                if k==len(groups)+1: groups.append("")
+                elif k!=len(groups) or k==0: raise ValueError("NG8: out-of-order shot labels")
+                body=body[m.end():]
+            if not groups: raise ValueError("NG8: expected [Shot 1] after the first timestamp")
+            groups[-1]=(groups[-1]+" "+body).strip()
+    if len(groups)!=len(labels) or not all(groups):
+        raise ValueError(f"NG8: got {len(groups)} shot groups for {len(labels)} windows. Check numbered shot labels.")
+    return "\n".join(f"{t} [Shot {i}] {a}" for i,(t,a) in enumerate(zip(labels,groups),1))
+
+
+def _ng8_merge_cues(original, enhanced):
+
+    def rows(text):
+
+        result = {}
+
+        for line in text.splitlines():
+
+            label, _, action = line.partition(" ")
+
+            key = tuple(
+                re.findall(
+                    r"\d+(?:\.\d+)?",
+                    label
+                )
+            )
+
+            key = tuple(float(x) for x in key)
+
+            if not key or key in result or not action.strip():
+                return {}
+
+            result[key] = (
+                label,
+                action.strip()
+            )
+
+        return result
+
+    src = rows(original)
+    gen = rows(enhanced)
+
+    # Reject missing, duplicate or changed timestamps
+
+    if not src or src.keys() != gen.keys():
+
+        print(
+            "[NG8] Cue mismatch. "
+            "Using original schedule."
+        )
+
+        return original
+
+    out = []
+
+    for key, (label, old) in src.items():
+
+        new = gen[key][1]
+
+        # Protect explicit user references and shot markers
+
+        tags = r"<Picture\s+\d+>|\[Shot\s+\d+\]"
+
+        original_tags = set(
+            re.findall(tags, old, re.I)
+        )
+
+        enhanced_tags = set(
+            re.findall(tags, new, re.I)
+        )
+
+        if not original_tags <= enhanced_tags:
+
+            new = old
+
+            print(
+                "[NG8] Kept explicit tags at",
+                label
+            )
+
+        # Original timing, enhanced description
+
+        out.append(label + " " + new)
+
+    print(
+        "[NG8] Enhanced actions with original timing"
+    )
+
+    return "\n".join(out)
+
+
+
+def _ng8_continuous(mode, user, scene, schedule):
+
+    # Manual override
+    if mode != "Auto":
+        return mode == "Continuous"
+
+    def detect(text):
+
+        t = re.sub(r"\s+", " ", text.lower())
+
+        t = re.sub(
+            r"\b(?:do not|don't|never)\s+cut\b",
+            "no cuts",
+            t
+        )
+
+        # Explicit continuous shot instructions
+        if re.search(
+            r"\b(?:no cuts?|without (?:any )?cuts?|uncut|one take|"
+            r"(?:single|one|continuous|uninterrupted)[ -]"
+            r"(?:continuous )?(?:shot|take))\b",
+            t
+        ):
+            return True
+
+        # Multiple shots and explicit cuts
+        if re.search(
+            r"\[shot\s*(?:[2-9]|\d{2,})\]|"
+            r"\b(?:cuts? (?:to|away|back)|"
+            r"(?:hard|jump|match|smash) cuts?|"
+            r"(?:multiple|separate|distinct|two|three|[2-9]) shots)\b",
+            t
+        ):
+            return False
+
+        return None
+
+    # User instructions take priority
+    result = detect(user)
+
+    # Otherwise inspect effective conditioning
+    if result is None:
+        result = detect(schedule + "\n" + scene)
+
+    # Default to continuous generation
+    return True if result is None else result
+
+
 class NG8OpenWebUI:
     CATEGORY = "NG8/Open WebUI"
     FUNCTION = "enhance"
-    RETURN_TYPES = ("STRING", "STRING", "STRING", "FLOAT", "STRING", "STRING", "INT")
-    RETURN_NAMES = ("enhanced_prompt", "original_prompt", "statistics", "duration", "global_prompt", "prompt_schedule", "window_frames")
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "FLOAT", "STRING", "STRING", "INT", "BOOLEAN")
+    RETURN_NAMES = ("enhanced_prompt", "original_prompt", "statistics", "duration", "global_prompt", "prompt_schedule", "window_frames", "continuous_shot")
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -260,6 +552,13 @@ class NG8OpenWebUI:
                 "step": 17,
                 "tooltip": "Maximum temporal window your GPU handles comfortably at the selected resolution. Applies to automatic and manual modes. 124 = 5.17s, 192 = 8s, 243 = 10.13s, 362 = 15.08s."
             }),
+            "shot_mode": (
+                ["Auto", "Continuous", "Multiple Shots"],
+                {
+                    "default": "Auto",
+                    "tooltip": "Automatically detect camera cuts and multiple shots from the user prompt and effective schedule, or manually force the desired behavior."
+                }
+            ),
             "images": ("IMAGE",),
             "duration": ("FLOAT", {
                 "forceInput": True,
@@ -274,7 +573,7 @@ class NG8OpenWebUI:
 
     def enhance(self, server_override, model, skills, system_prompt, user_prompt,
                 temperature, thinking, max_tokens, timeout, bypass, cache,
-                images=None, duration=None, window_frames=124, auto_window=True, max_window_frames=192):
+                images=None, duration=None, window_frames=124, auto_window=True, max_window_frames=192, shot_mode="Auto"):
 
         seconds, duration_source = resolve_duration(user_prompt, duration)
 
@@ -391,14 +690,53 @@ class NG8OpenWebUI:
 
         manual = split_h3_prompt(user_prompt)[1]
 
+        import re as _shot_re
+        _multi = (window_count > 1 and not manual and not bypass and
+                  (shot_mode == "Multiple Shots" or
+                   (shot_mode == "Auto" and
+                    (_shot_re.search(r"\b(?:[2-9]|[1-9]\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:distinct\s+|separate\s+)?shots\b",user_prompt,_shot_re.I)
+                     or not _ng8_continuous(shot_mode,user_prompt,"","")))))
+        _labels = list(ng8_cues(window_count)) if _multi else []
+        if _multi and len(_labels)!=window_count:
+            raise ValueError("NG8: expected one label per window")
+
+        _nref = len(images) if images is not None and not bypass and (
+            "ng8-minimax-h3-temporal-r2v" in str(skills).lower()) else 0
+        if _nref:
+            system_prompt = (system_prompt or "") + (
+                "\nNG8 metadata extension. First inspect all pictures for printed numerical measurements, "
+                "including vertical SIZE REFERENCE diagrams. Use a standing figure's vertical size as height. "
+                "Use user-provided heights first. Keep approximate units. Never infer scale from pixels. "
+                "Before the visual paragraph output exactly one [References] block, closed with [/References]. "
+                f"Inside write exactly {_nref} rows, one per picture in input order. "
+                "Row format: <Picture N> | character name | physical height with units. "
+                "Use N/A for missing heights or noncharacters. No sample values or extra prose. "
+                "Use this block for heights instead of repeating them in actions. "
+                "Keep character names and picture tags in their timed actions. "
+                "The block is separate from the untimed visual paragraph.\n")
+
         def finish(text, stats):
+            heights = {}
+            if _nref:
+                text, heights = _ng8_heights(text,_nref)
 
             scene, schedule = split_h3_prompt(text)
 
             if manual:
 
-                # Explicit user timing takes priority.
-                schedule = manual
+                schedule = (
+                    manual
+                    if bypass
+                    else _ng8_merge_cues(
+                        manual,
+                        schedule
+                    )
+                )
+
+            elif _multi:
+                schedule = _ng8_group_shots(schedule, _labels, user_prompt)
+                text = scene.strip() + "\n\n" + schedule
+                print("[NG8] Grouped shots:", len(_labels))
 
             elif not bypass and window_count > 1:
 
@@ -438,6 +776,15 @@ class NG8OpenWebUI:
             # A single window bypasses H3's timeline
             # processing. Restore complete conditioning.
 
+            if heights and schedule:
+                if window_count > 1:
+                    scene = _ng8_height_block(scene,schedule,heights,user_prompt)
+                else:
+                    for n,v in heights.items():
+                        tag=f"<Picture {n}>"
+                        if tag in schedule:
+                            scene += f"\nStanding height of {tag}: {v}."
+                text = scene.rstrip()+"\n\n"+schedule
             if window_count == 1:
 
                 if schedule:
@@ -460,6 +807,18 @@ class NG8OpenWebUI:
                     + schedule
                 )
 
+            continuous = False if _multi else _ng8_continuous(
+                shot_mode,
+                user_prompt,
+                scene,
+                schedule
+            )
+
+            print(
+                f"[NG8] shot_mode={shot_mode} "
+                f"continuous_shot={continuous}"
+            )
+
             if duration_source != "default":
                 info = {"status": stats} if bypass else json.loads(stats)
                 info["duration_seconds"] = seconds
@@ -471,7 +830,7 @@ class NG8OpenWebUI:
                     "ng8_preview": [text],
                     "ng8_stats": [stats]
                 },
-                "result": (text, user_prompt, stats, seconds, scene, schedule, window_frames)
+                "result": (text, user_prompt, stats, seconds, scene, schedule, window_frames, continuous)
             }
         if bypass:
             return finish(user_prompt, "Bypassed")
@@ -491,7 +850,19 @@ class NG8OpenWebUI:
             )
 
         # NG8 dynamic temporal generation awareness
-        if frames > window_frames:
+        if _multi:
+            system_prompt += (
+                "\nIndependent shots. Return one untimed shared visual paragraph without names, characters or picture tags. "
+                "Then write exactly one line per label below. Copy each label exactly once. "
+                "Keep all actions and ending poses within their assigned shot. Use the supplied names and "
+                "original <Picture N> references. Do not infer species from costumes or accessories. "
+                "Write each visible character's exact name followed by their picture tag. Record known standing heights "
+                "in the requested reference block when enabled, otherwise in relevant shots. "
+                "Never invent dimensions. For shared shots preserve relative standing scale before crouching. "
+                "Keep offscreen characters unnamed. Preserve solo framing, actions and gaze directions. "
+                "Finish with overall_soundscape and non_diegetic_music fields. Keep audio events in their own shot.\n"
+                + "\n".join(f"{t} [Shot {i}]" for i,t in enumerate(_labels,1)))
+        elif frames > window_frames:
             system_prompt = system_prompt.rstrip() + (
                 f"\n\nTEMPORAL GENERATION AWARENESS\n"
                 f"Video duration: {seconds:g} seconds.\n"
@@ -521,7 +892,7 @@ class NG8OpenWebUI:
             )
 
 
-        if window_count > 1 and not manual:
+        if window_count > 1 and not manual and not _multi:
 
             system_prompt += (
                 "\nFor this render use these exact cue "
