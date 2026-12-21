@@ -175,3 +175,27 @@ For **one window**, global_prompt contains the complete scene and timeline. The 
 With enhancement enabled and no explicit timestamps, NG8 supplies timing cues to the model for multi-window jobs and retimes the returned actions. If the model returns fewer timed lines than windows, add actions or supply an explicit schedule. Bypass skips the model and cannot invent actions.
 
 Check the console for `[NG8 Temporal]` and the effective schedule, or attach text displays to both split outputs. Restart ComfyUI and refresh the browser after upgrading.
+
+## Install the MiniMax H3 reference-to-video skill
+
+The [R2V skill](skills/ng8-minimax-h3-temporal-r2v.md) helps a vision model turn ordered images and a written scene into timed actions. It supports continuous takes and independent shots. Installing the ComfyUI node alone does not install the skill on your Open WebUI server.
+
+1. Open the skill link above and select **Raw** to see the complete Markdown source.
+2. In Open WebUI, open **Workspace → Skills** and create a skill. Use `ng8-minimax-h3-temporal-r2v` as its name and ID where editable. Copy the description from the header and paste the instructions below the closing `---` into the content field. Save the skill.
+3. In ComfyUI, click **Refresh / select model and skills** on NG8 Open WebUI. Choose a vision model, explicitly select the R2V skill and click **Apply**. Leave bypass off. Disable caching for the first run after a skill edit.
+4. Supply up to eight images in the same order to the prompt node and H3 reference inputs. Use one line per image assignment. Check the effective schedule for the expected picture numbers.
+
+### Try a continuous take
+
+```text
+Duration: 15 seconds
+Image 1 is Pip.
+Image 2 is Rowan.
+
+One continuous shot in a sunny clearing. Pip waves to the right.
+Rowan walks in and waves back. Rowan crouches for a high five.
+Pip taps Rowan's palm, lowers a paw and blinks as Rowan nods.
+Gentle wind in the leaves. Both characters remain silent throughout. No music.
+```
+
+The skill guides prompt writing. Independent window splicing, per-shot image filtering and per-window height insertion in the tested workflow rely on separate changes to the MiniMax H3 Temporal Window node. Those patches are not included here.
