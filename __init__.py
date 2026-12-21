@@ -465,6 +465,92 @@ def _ng8_merge_cues(original, enhanced):
 
 
 
+def _ng8_clean_tags(text):
+    import re
+    return re.sub(r"<[ \t]*picture[ \t]*(?:(?:and\b|#)[ \t]*)?([1-8])[ \t]*>",
+                  r"<Picture \1>", text, flags=re.I)
+
+
+def _ng8_restore_audio(text, user):
+    import re
+    # Accept standalone global instructions, not individual timed cues.
+    requests=[]
+    for line in user.splitlines():
+        if re.match(r"^\s*(?:\d+(?:\.\d+)?\s*s\s*:|\[|(?:first|next|then|finally|shot)\b)",line,re.I):
+            continue
+        line=re.sub(r"^\s*(?:overall_soundscape|audio)\s*:\s*", "",line,flags=re.I)
+        requests.extend(re.split(r"[.!?;]\s*|,\s*(?=no\b)",line.lower()))
+    mute=music=voices=quiet=False
+    for part in requests:
+        part=part.strip()
+        if part in ("complete silence","total silence","no audio","silent video"):
+            mute=True
+        if part in ("both characters remain silent throughout","all characters remain silent","all characters remain silent throughout"):
+            quiet=True
+        m=re.fullmatch(r"(?:no|without|no spoken)\s+(.+?)(?: throughout(?: the (?:video|clip))?)?",part)
+        if not m: continue
+        terms=set(re.split(r"\s*(?:,\s*(?:and |or )?|\s+(?:and|or)\s+)",m[1]))
+        if terms-{"dialogue","dialog","speech","talking","spoken words","music","background music","singing","vocalizations","narration","vocals","voiceover"}:
+            continue
+        music |= bool(terms & {"music","background music"})
+        voices |= bool(terms & {"dialogue","dialog","speech","talking","spoken words"})
+        quiet |= voices and "singing" in terms and "vocalizations" in terms
+    def field(src,key,value):
+        pattern=r"(?im)^[ \t]*"+key+r"[ \t]*:[^\r\n]*"
+        row=key+": "+value
+        if re.search(pattern,src):
+            return re.sub(pattern,lambda _:row,src,count=1)
+        return row+"\n"+src
+    if mute or music:
+        text=field(text,"non_diegetic_music","N/A")
+    if mute:
+        return field(text,"overall_soundscape","N/A")
+    if voices or quiet:
+        m=re.search(r"(?im)^[ \t]*overall_soundscape[ \t]*:([^\r\n]*)",text)
+        ambience=m[1].strip() if m else ""
+        if ambience.lower().rstrip(".") in ("none","n/a"): ambience=""
+        cue="No dialogue, speech, singing or vocalizations." if quiet else "No dialogue or speech."
+        if cue.lower() not in ambience.lower():
+            text=field(text,"overall_soundscape",(ambience.rstrip(".")+"."+" " if ambience else "")+cue)
+    return text
+
+
+def _ng8_visible_refs(schedule, original, count):
+    import re
+    aliases={int(i):a.strip() for i,a in re.findall(
+        r"(?im)^[ \t]*(?:image|picture)\s+(\d+)\s+is\s+([^.,\r\n]+)", original)}
+    tag=re.compile(r"<Picture (\d+)>")
+    leave=r"(?:exits?|leaves?|walks? out of|moves? out of|runs? out of|steps? out of|disappears? from)\s+(?:the\s+)?(?:frame|scene|view|shot)\b"
+    active={}
+    out=[]
+    for line in schedule.splitlines():
+        ids={int(i) for i in tag.findall(line)}
+        if not line.strip() or any(i<1 or i>count for i in ids):
+            out.append(line)
+            continue
+        for i in sorted(ids):
+            name=aliases.get(i,"")
+            if len(name)>48 or not re.fullmatch(r"[\w '-]+",name) or not re.search(
+                re.escape(name)+r"\s+<Picture "+str(i)+">",schedule,re.I):
+                name=""
+            active[i]=(name+" " if name else "")+f"<Picture {i}>"
+        missing=[v for i,v in active.items() if i not in ids]
+        if missing:
+            line=line.rstrip()+(" " if line.rstrip().endswith((".", "!", "?")) else ". ")
+            line+=" and ".join(missing)+(" remains" if len(missing)==1 else " remain")+" visible."
+        out.append(line)
+        for i,label in list(active.items()):
+            token=re.escape(f"<Picture {i}>")
+            name=aliases.get(i,"")
+            subject=token
+            if name and label.startswith(name+" "):
+                subject=r"(?:"+token+r"|\b"+re.escape(name)+r"\b)"
+            size=r"""(?:\s+(?:\d+(?:\.\d+)?\s*(?:cm|mm|m|ft|in|'\d+")|\([^)]*\)))*"""
+            if re.search(subject+size+r"\s+"+leave,line,re.I):
+                del active[i]
+    return "\n".join(out)
+
+
 def _ng8_continuous(mode, user, scene, schedule):
 
     # Manual override
@@ -513,6 +599,75 @@ def _ng8_continuous(mode, user, scene, schedule):
     return True if result is None else result
 
 
+def _ng8_auto_timeline(prompt):
+    """Conservative scene-change detection. A moving camera alone is insufficient."""
+    t = " ".join(prompt.lower().split())
+    if "||" in t:
+        return "explicit states"
+    if re.search(r"\banthropochronism\b|\b(?:through|across|between|over) (?:the )?(?:time|ages|centuries|(?:historical )?eras)\b|\b(?:changing|multiple|different|successive|historical) eras\b", t):
+        return "time progression"
+    periods = re.findall(r"\b(?:\d{3,4}s|\d+(?:st|nd|rd|th)[ -]century|roman|medieval|renaissance|victorian|present[ -]day|near[ -]future)\b", t)
+    if len(set(periods)) >= 2:
+        return "multiple periods"
+    env = r"\b(?:environments?|landscapes?|surroundings|backgrounds?|settings?|scenery|forest|desert|city|village|room|mountains?|seasons?|world|terrain|locations?)\b"
+    change = r"\b(?:morph\w*|transform\w*|evolv\w*|changes? into|becomes?|turns? into|shifts? (?:into|from)|transitions? (?:into|from|through|between))\b"
+    if re.search(env+r"[^.!?]{0,65}"+change+"|"+change+r"[^.!?]{0,65}"+env, t):
+        return "environment change"
+    return ""
+
+
+def _ng8_persist(schedule, frames, size, step, seconds):
+    """Split only declared visual states at the first new frame of each H3 prefix window."""
+    import math
+    rows = []
+    pattern = r'(?:(\d+(?:\.\d+)?)s:|\[([\d.]+)s-([\d.]+)s\])\s*(.*)'
+    for line in schedule.splitlines():
+        match = re.fullmatch(pattern, line.strip())
+        if not match:
+            raise ValueError("Persistent mode requires one timed cue per line.")
+        point, start, stop, body = match.groups()
+        action, _, state = body.partition("||")
+        state = state.strip()
+        if re.search(r'\[shot\b|\|\||["“”]', state, re.I):
+            raise ValueError("Use a plain visual state after || without shots or quotes.")
+        rows.append((float(point or start), float(stop) if stop else None,
+                     line.split("||")[0].rstrip(), state))
+    result = []
+    missing = []
+    # Same fixed geometry as enhance(): prefix=39, skip_tail=True, 24 fps.
+    # Last window can shift left. Its new content still follows the previous retained end.
+    boundaries = [math.ceil((end - 17) * 10000 / 24) / 10000
+                  for end in range(size, frames, step)]
+    for i, (start, stop, original, state) in enumerate(rows):
+        next_at = rows[i+1][0] if i+1 < len(rows) else seconds
+        if next_at <= start or (stop is not None and stop <= start):
+            raise ValueError("Persistent mode requires ascending cues inside the duration.")
+        limit = min(next_at, stop if stop is not None else seconds)
+        points = [t for t in boundaries if start < t and t + .05 < limit]
+        if not points or not state or state.lower() in ('none', 'n/a'):
+            result.append(original)
+            if points and not state:
+                missing.append(start)
+            continue
+        if stop is not None and stop > next_at and i+1 < len(rows):
+            raise ValueError("Persistent ranges must not overlap.")
+        if stop is not None:
+            original = f"[{start:g}s-{points[0]}s]" + original.partition("]")[2]
+        result.append(original)
+        for j, t in enumerate(points):
+            label = f"{t}s:"
+            if stop is not None:
+                end = points[j+1] if j+1 < len(points) else stop
+                label = f"[{t}s-{end}s]"
+            result.append(f"{label} {state}")
+    if missing:
+        print("[NG8] Missing || state at seconds", missing, "- kept these actions unchanged.")
+    if not missing and len(result) == len(rows):
+        print("[NG8] No eligible states crossed a boundary. Original cue timing retained.")
+    print("[NG8] Persistent continuation cues:", len(result)-len(rows))
+    return "\n".join(result)
+
+
 class NG8OpenWebUI:
     CATEGORY = "NG8/Open WebUI"
     FUNCTION = "enhance"
@@ -559,6 +714,10 @@ class NG8OpenWebUI:
                     "tooltip": "Automatically detect camera cuts and multiple shots from the user prompt and effective schedule, or manually force the desired behavior."
                 }
             ),
+            "timeline_mode": (["Auto", "Actions", "Persistent"], {
+                "default": "Auto",
+                "tooltip": "Auto detects era and environment changes. Persistent repeats only visual state after || at H3 window boundaries. Requires prefix 39, skip_tail on, full final window, 24 fps. No Extend Video."
+            }),
             "images": ("IMAGE",),
             "duration": ("FLOAT", {
                 "forceInput": True,
@@ -573,7 +732,7 @@ class NG8OpenWebUI:
 
     def enhance(self, server_override, model, skills, system_prompt, user_prompt,
                 temperature, thinking, max_tokens, timeout, bypass, cache,
-                images=None, duration=None, window_frames=124, auto_window=True, max_window_frames=192, shot_mode="Auto"):
+                images=None, duration=None, window_frames=124, auto_window=True, max_window_frames=192, shot_mode="Auto", timeline_mode="Auto"):
 
         seconds, duration_source = resolve_duration(user_prompt, duration)
 
@@ -688,7 +847,7 @@ class NG8OpenWebUI:
                 for j in range(count)
             ]
 
-        manual = split_h3_prompt(user_prompt)[1]
+        manual = split_h3_prompt(_ng8_clean_tags(user_prompt))[1]
 
         import re as _shot_re
         _multi = (window_count > 1 and not manual and not bypass and
@@ -715,7 +874,17 @@ class NG8OpenWebUI:
                 "Keep character names and picture tags in their timed actions. "
                 "The block is separate from the untimed visual paragraph.\n")
 
+        reason = _ng8_auto_timeline(user_prompt) if timeline_mode == "Auto" else ""
+        eligible = window_count > 1 and not _multi and shot_mode != "Multiple Shots"
+        persistent = eligible and (timeline_mode == "Persistent" or bool(reason))
+        selected = "Persistent" if persistent else "Actions"
+        if not eligible:
+            selected = "single window" if window_count == 1 else "independent shots"
+        print(f"[NG8] timeline_mode={timeline_mode} -> {selected}" +
+              (f" ({reason})" if persistent and reason else ""))
+
         def finish(text, stats):
+            text = _ng8_restore_audio(_ng8_clean_tags(text), user_prompt)
             heights = {}
             if _nref:
                 text, heights = _ng8_heights(text,_nref)
@@ -773,9 +942,38 @@ class NG8OpenWebUI:
                     for t, a in zip(labels, actions)
                 )
 
+            schedule = _ng8_clean_tags(schedule)
             # A single window bypasses H3's timeline
             # processing. Restore complete conditioning.
 
+            if window_count > 1:
+                continuous = False if _multi else _ng8_continuous(
+                    shot_mode,
+                    user_prompt,
+                    scene,
+                    schedule
+                )
+                if continuous and _nref and schedule:
+                    updated = _ng8_visible_refs(schedule, user_prompt, _nref)
+                    if updated != schedule:
+                        schedule = updated
+                        text = scene.rstrip()+"\n\n"+schedule
+            if persistent and schedule:
+                if continuous:
+                    if timeline_mode == "Auto":
+                        # Do not repeat quoted lines, one-off gestures or malformed metadata.
+                        safe = []
+                        for row in schedule.splitlines():
+                            action, sep, state = row.partition("||")
+                            if sep and re.search(r'["“”]|\[shot\b|\|\||\b(?:high[ -]?fives?|waves?|says?|speaks?|shouts?|asks?|dialogue|jumps?|claps?|enters?|exits?|camera|transitions?)\b', state, re.I):
+                                row = action.rstrip() + " || NONE"
+                            safe.append(row)
+                        schedule = "\n".join(safe)
+                    schedule = _ng8_persist(schedule, frames, window_frames, step, seconds)
+                else:
+                    print("[NG8] Independent schedule detected. Continuations disabled.")
+                    schedule = "\n".join(row.split("||")[0].rstrip() for row in schedule.splitlines())
+                text = scene.rstrip()+"\n\n"+schedule
             if heights and schedule:
                 if window_count > 1:
                     scene = _ng8_height_block(scene,schedule,heights,user_prompt)
@@ -807,12 +1005,13 @@ class NG8OpenWebUI:
                     + schedule
                 )
 
-            continuous = False if _multi else _ng8_continuous(
-                shot_mode,
-                user_prompt,
-                scene,
-                schedule
-            )
+            if window_count == 1:
+                continuous = False if _multi else _ng8_continuous(
+                    shot_mode,
+                    user_prompt,
+                    scene,
+                    schedule
+                )
 
             print(
                 f"[NG8] shot_mode={shot_mode} "
@@ -908,6 +1107,21 @@ class NG8OpenWebUI:
                 "lines after the actions."
             )
 
+        if persistent and timeline_mode == "Auto":
+            system_prompt += (
+                "\nFor action-only beats such as a high five, speech or gesture use || NONE. "
+                "For scene changes and lasting environments give only the visible surroundings after ||."
+            )
+        if persistent:
+            system_prompt += (
+                "\nNG8 persistent output format. Global paragraph contains only invariant visual style "
+                "and camera behavior. Keep each timestamp and its full action on one line. "
+                "At the end of EACH timed line append a literal || followed by a short standalone "
+                "description of the visible scene AFTER that action, including setting, era and "
+                "relevant picture tags. Preserve supplied states. No transitions, shot labels, "
+                "speech, sound, one-time gestures or camera commands after ||. Use || NONE if "
+                "there is no lasting visual state. Do not add timestamps."
+            )
         if system_prompt.strip():
             messages.append({"role": "system", "content": system_prompt})
         content = user_prompt
