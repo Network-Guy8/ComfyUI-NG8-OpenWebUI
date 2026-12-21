@@ -616,8 +616,45 @@ def _ng8_auto_timeline(prompt):
     return ""
 
 
+def _ng8_transition_state(raw):
+    """Recognize only the optional terminal field, never words inside the state."""
+    state, sep, marker = raw.partition("||")
+    return state.strip(), bool(sep and marker.strip().upper() == "TRANSITION")
+
+
+def _ng8_safe_states(schedule):
+    def brief_reveal(action):
+        # Restrict inference to the opening sentence of point cues.
+        cue = re.match(r'^\s*\d+(?:\.\d+)?s:\s*(.*)', action)
+        if not cue or re.search(r'["“”]|\b(?:gradually|slowly|slow|continuous\w*|throughout|over \d+|\d{1,3}(?:\.\d+)?\s*(?:s|seconds?))\b', cue[1], re.I):
+            return False
+        first = re.split(r'[.!?]', cue[1], 1)[0]
+        return bool(re.search(
+            r'^(?:(?:the )?camera (?:moves|glides|drifts|pushes|passes|tracks|travels)|'
+            r'(?:moving|passing|gliding|pushing|drifting)) (?:through|behind|past) .{1,90}?'
+            r'(?:,\s*the scene (?:enters|shifts to|transitions to)| into|,\s*(?:revealing|emerging into)) '
+            r'.{0,90}\b(?:parlou?r|room|home|hall|villa|courtyard|house|apartment|cottage|chamber|banquet|plaza|street|village)\b',
+            first, re.I))
+
+    print("[NG8] Auto entrance detection active")
+    # Do not repeat quoted lines, one-off gestures or malformed metadata.
+    safe = []
+    for row in schedule.splitlines():
+        action, sep, state = row.partition("||")
+        visual, marked = _ng8_transition_state(state)
+        if marked:
+            state = visual
+        if sep and re.search(r'["“”]|\[shot\b|\|\||\b(?:high[ -]?fives?|waves?|says?|speaks?|shouts?|asks?|dialogue|jumps?|claps?|enters?|exits?|camera|transitions?)\b', state, re.I):
+            row = action.rstrip() + " || NONE"
+        elif sep and not marked and visual and visual.lower() not in ('none', 'n/a') and brief_reveal(action):
+            row = row.rstrip() + " || TRANSITION"
+            print("[NG8] Inferred entrance", action.split(":", 1)[0])
+        safe.append(row)
+    return "\n".join(safe)
+
+
 def _ng8_persist(schedule, frames, size, step, seconds):
-    """Split only declared visual states at the first new frame of each H3 prefix window."""
+    """Split declared states at retained boundaries and end marked entrances early."""
     import math
     rows = []
     pattern = r'(?:(\d+(?:\.\d+)?)s:|\[([\d.]+)s-([\d.]+)s\])\s*(.*)'
@@ -627,23 +664,30 @@ def _ng8_persist(schedule, frames, size, step, seconds):
             raise ValueError("Persistent mode requires one timed cue per line.")
         point, start, stop, body = match.groups()
         action, _, state = body.partition("||")
-        state = state.strip()
+        visual, transition = _ng8_transition_state(state)
+        state = visual if transition else state.strip()
         if re.search(r'\[shot\b|\|\||["“”]', state, re.I):
             raise ValueError("Use a plain visual state after || without shots or quotes.")
         rows.append((float(point or start), float(stop) if stop else None,
-                     line.split("||")[0].rstrip(), state))
+                     line.split("||")[0].rstrip(), state, transition))
     result = []
     missing = []
     # Same fixed geometry as enhance(): prefix=39, skip_tail=True, 24 fps.
     # Last window can shift left. Its new content still follows the previous retained end.
     boundaries = [math.ceil((end - 17) * 10000 / 24) / 10000
                   for end in range(size, frames, step)]
-    for i, (start, stop, original, state) in enumerate(rows):
+    for i, (start, stop, original, state, transition) in enumerate(rows):
         next_at = rows[i+1][0] if i+1 < len(rows) else seconds
         if next_at <= start or (stop is not None and stop <= start):
             raise ValueError("Persistent mode requires ascending cues inside the duration.")
         limit = min(next_at, stop if stop is not None else seconds)
         points = [t for t in boundaries if start < t and t + .05 < limit]
+        # Never extend a transition past an earlier retained boundary. Do not
+        # split short cues or create near-duplicate labels at a boundary.
+        if transition and state and state.lower() not in ("none", "n/a"):
+            handoff = round(start + 1.5, 4)
+            if handoff + .05 < (points[0] if points else limit):
+                points.insert(0, handoff)
         if not points or not state or state.lower() in ('none', 'n/a'):
             result.append(original)
             if points and not state:
@@ -961,14 +1005,7 @@ class NG8OpenWebUI:
             if persistent and schedule:
                 if continuous:
                     if timeline_mode == "Auto":
-                        # Do not repeat quoted lines, one-off gestures or malformed metadata.
-                        safe = []
-                        for row in schedule.splitlines():
-                            action, sep, state = row.partition("||")
-                            if sep and re.search(r'["“”]|\[shot\b|\|\||\b(?:high[ -]?fives?|waves?|says?|speaks?|shouts?|asks?|dialogue|jumps?|claps?|enters?|exits?|camera|transitions?)\b', state, re.I):
-                                row = action.rstrip() + " || NONE"
-                            safe.append(row)
-                        schedule = "\n".join(safe)
+                        schedule = _ng8_safe_states(schedule)
                     schedule = _ng8_persist(schedule, frames, window_frames, step, seconds)
                 else:
                     print("[NG8] Independent schedule detected. Continuations disabled.")
@@ -1120,7 +1157,13 @@ class NG8OpenWebUI:
                 "description of the visible scene AFTER that action, including setting, era and "
                 "relevant picture tags. Preserve supplied states. No transitions, shot labels, "
                 "speech, sound, one-time gestures or camera commands after ||. Use || NONE if "
-                "there is no lasting visual state. Do not add timestamps."
+                "there is no lasting visual state. Do not add timestamps. "
+                "Only for a brief one-time entrance or reveal into a DIFFERENT environment, "
+                "append a third field: action || established visual state || TRANSITION. "
+                "Describe the destination including ongoing activity, without repeating the entrance. "
+                "The node switches to that state within 1.5 seconds. Never use this marker for "
+                "explicitly timed or gradual transformations, continuous movement within a scene, "
+                "character entrances, gestures, speech, or NONE. Keep user-supplied fields intact."
             )
         if system_prompt.strip():
             messages.append({"role": "system", "content": system_prompt})
