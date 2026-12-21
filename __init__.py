@@ -465,6 +465,92 @@ def _ng8_merge_cues(original, enhanced):
 
 
 
+def _ng8_clean_tags(text):
+    import re
+    return re.sub(r"<[ \t]*picture[ \t]*(?:(?:and\b|#)[ \t]*)?([1-8])[ \t]*>",
+                  r"<Picture \1>", text, flags=re.I)
+
+
+def _ng8_restore_audio(text, user):
+    import re
+    # Accept standalone global instructions, not individual timed cues.
+    requests=[]
+    for line in user.splitlines():
+        if re.match(r"^\s*(?:\d+(?:\.\d+)?\s*s\s*:|\[|(?:first|next|then|finally|shot)\b)",line,re.I):
+            continue
+        line=re.sub(r"^\s*(?:overall_soundscape|audio)\s*:\s*", "",line,flags=re.I)
+        requests.extend(re.split(r"[.!?;]\s*|,\s*(?=no\b)",line.lower()))
+    mute=music=voices=quiet=False
+    for part in requests:
+        part=part.strip()
+        if part in ("complete silence","total silence","no audio","silent video"):
+            mute=True
+        if part in ("both characters remain silent throughout","all characters remain silent","all characters remain silent throughout"):
+            quiet=True
+        m=re.fullmatch(r"(?:no|without|no spoken)\s+(.+?)(?: throughout(?: the (?:video|clip))?)?",part)
+        if not m: continue
+        terms=set(re.split(r"\s*(?:,\s*(?:and |or )?|\s+(?:and|or)\s+)",m[1]))
+        if terms-{"dialogue","dialog","speech","talking","spoken words","music","background music","singing","vocalizations","narration","vocals","voiceover"}:
+            continue
+        music |= bool(terms & {"music","background music"})
+        voices |= bool(terms & {"dialogue","dialog","speech","talking","spoken words"})
+        quiet |= voices and "singing" in terms and "vocalizations" in terms
+    def field(src,key,value):
+        pattern=r"(?im)^[ \t]*"+key+r"[ \t]*:[^\r\n]*"
+        row=key+": "+value
+        if re.search(pattern,src):
+            return re.sub(pattern,lambda _:row,src,count=1)
+        return row+"\n"+src
+    if mute or music:
+        text=field(text,"non_diegetic_music","N/A")
+    if mute:
+        return field(text,"overall_soundscape","N/A")
+    if voices or quiet:
+        m=re.search(r"(?im)^[ \t]*overall_soundscape[ \t]*:([^\r\n]*)",text)
+        ambience=m[1].strip() if m else ""
+        if ambience.lower().rstrip(".") in ("none","n/a"): ambience=""
+        cue="No dialogue, speech, singing or vocalizations." if quiet else "No dialogue or speech."
+        if cue.lower() not in ambience.lower():
+            text=field(text,"overall_soundscape",(ambience.rstrip(".")+"."+" " if ambience else "")+cue)
+    return text
+
+
+def _ng8_visible_refs(schedule, original, count):
+    import re
+    aliases={int(i):a.strip() for i,a in re.findall(
+        r"(?im)^[ \t]*(?:image|picture)\s+(\d+)\s+is\s+([^.,\r\n]+)", original)}
+    tag=re.compile(r"<Picture (\d+)>")
+    leave=r"(?:exits?|leaves?|walks? out of|moves? out of|runs? out of|steps? out of|disappears? from)\s+(?:the\s+)?(?:frame|scene|view|shot)\b"
+    active={}
+    out=[]
+    for line in schedule.splitlines():
+        ids={int(i) for i in tag.findall(line)}
+        if not line.strip() or any(i<1 or i>count for i in ids):
+            out.append(line)
+            continue
+        for i in sorted(ids):
+            name=aliases.get(i,"")
+            if len(name)>48 or not re.fullmatch(r"[\w '-]+",name) or not re.search(
+                re.escape(name)+r"\s+<Picture "+str(i)+">",schedule,re.I):
+                name=""
+            active[i]=(name+" " if name else "")+f"<Picture {i}>"
+        missing=[v for i,v in active.items() if i not in ids]
+        if missing:
+            line=line.rstrip()+(" " if line.rstrip().endswith((".", "!", "?")) else ". ")
+            line+=" and ".join(missing)+(" remains" if len(missing)==1 else " remain")+" visible."
+        out.append(line)
+        for i,label in list(active.items()):
+            token=re.escape(f"<Picture {i}>")
+            name=aliases.get(i,"")
+            subject=token
+            if name and label.startswith(name+" "):
+                subject=r"(?:"+token+r"|\b"+re.escape(name)+r"\b)"
+            size=r"""(?:\s+(?:\d+(?:\.\d+)?\s*(?:cm|mm|m|ft|in|'\d+")|\([^)]*\)))*"""
+            if re.search(subject+size+r"\s+"+leave,line,re.I):
+                del active[i]
+    return "\n".join(out)
+
+
 def _ng8_continuous(mode, user, scene, schedule):
 
     # Manual override
@@ -688,7 +774,7 @@ class NG8OpenWebUI:
                 for j in range(count)
             ]
 
-        manual = split_h3_prompt(user_prompt)[1]
+        manual = split_h3_prompt(_ng8_clean_tags(user_prompt))[1]
 
         import re as _shot_re
         _multi = (window_count > 1 and not manual and not bypass and
@@ -716,6 +802,7 @@ class NG8OpenWebUI:
                 "The block is separate from the untimed visual paragraph.\n")
 
         def finish(text, stats):
+            text = _ng8_restore_audio(_ng8_clean_tags(text), user_prompt)
             heights = {}
             if _nref:
                 text, heights = _ng8_heights(text,_nref)
@@ -773,9 +860,22 @@ class NG8OpenWebUI:
                     for t, a in zip(labels, actions)
                 )
 
+            schedule = _ng8_clean_tags(schedule)
             # A single window bypasses H3's timeline
             # processing. Restore complete conditioning.
 
+            if window_count > 1:
+                continuous = False if _multi else _ng8_continuous(
+                    shot_mode,
+                    user_prompt,
+                    scene,
+                    schedule
+                )
+                if continuous and _nref and schedule:
+                    updated = _ng8_visible_refs(schedule, user_prompt, _nref)
+                    if updated != schedule:
+                        schedule = updated
+                        text = scene.rstrip()+"\n\n"+schedule
             if heights and schedule:
                 if window_count > 1:
                     scene = _ng8_height_block(scene,schedule,heights,user_prompt)
@@ -807,12 +907,13 @@ class NG8OpenWebUI:
                     + schedule
                 )
 
-            continuous = False if _multi else _ng8_continuous(
-                shot_mode,
-                user_prompt,
-                scene,
-                schedule
-            )
+            if window_count == 1:
+                continuous = False if _multi else _ng8_continuous(
+                    shot_mode,
+                    user_prompt,
+                    scene,
+                    schedule
+                )
 
             print(
                 f"[NG8] shot_mode={shot_mode} "
