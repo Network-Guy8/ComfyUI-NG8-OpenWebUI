@@ -432,26 +432,19 @@ def _ng8_merge_cues(original, enhanced):
 
         new = gen[key][1]
 
-        # Protect explicit user references and shot markers
-
-        tags = r"<Picture\s+\d+>|\[Shot\s+\d+\]"
-
-        original_tags = set(
-            re.findall(tags, old, re.I)
-        )
-
-        enhanced_tags = set(
-            re.findall(tags, new, re.I)
-        )
-
-        if not original_tags <= enhanced_tags:
-
+        # NG8 manual cue guard: the user owns the shot and picture tags.
+        shot = r"\[Shot\s+\d+\]"
+        pic = r"<Picture\s+[1-8]>"
+        # Discard auto-added shot prefixes on unnumbered user actions.
+        if not re.search(shot, old, re.I):
+            new = re.sub(r"^(?:\[Shot\s+\d+\]\s*)+", "", new, flags=re.I).strip()
+        clean = re.sub(pic, "", new, flags=re.I)
+        if (not new or re.search(r"[<>]|\[\s*shot", re.sub(shot, "", clean, flags=re.I), re.I)
+                or re.findall(shot, old, re.I) != re.findall(shot, new, re.I)
+                or bool(re.match(shot, old, re.I)) != bool(re.match(shot, new, re.I))
+                or re.findall(pic, old, re.I) != re.findall(pic, new, re.I)):
             new = old
-
-            print(
-                "[NG8] Kept explicit tags at",
-                label
-            )
+            print("[NG8] Restored original cue after tag mismatch:", label)
 
         # Original timing, enhanced description
 
@@ -995,6 +988,9 @@ class NG8OpenWebUI:
                         schedule
                     )
                 )
+
+                if not bypass:
+                    text = scene.rstrip() + "\n\n" + schedule
 
             elif _multi:
                 schedule = _ng8_group_shots(schedule, _labels, user_prompt)
