@@ -599,6 +599,50 @@ def _ng8_continuous(mode, user, scene, schedule):
     return True if result is None else result
 
 
+def _ng8_era_plan(prompt, seconds):
+    """Plan an ordered prose list, leaving ambiguous or explicitly timed prompts alone."""
+    text = " ".join(prompt.split())
+    if not re.search(r"\b(?:histor\w*|eras?|centuries|chronologically|through time)\b", text, re.I):
+        return []
+    if re.search(r"\b(?:at|for|last|first|final|over)\s+(?:the\s+)?\d+(?:\.\d+)?\s*(?:s|secs?|seconds?)\b|\d+:\d\d", text, re.I):
+        return []
+    seq = re.search(
+        r"\b(?:progress|travel|move|journey|advance|continue|pass|evolve)(?: chronologically)? through (?=[^.!?]*[,;→])"
+        r"([^.!?]+)|\b(?:eras|periods|epochs)(?: in order)?\s*:\s*([^.!?]+)", text, re.I)
+    if not seq:
+        return []
+    items = [x.strip() for x in re.split(r"\s*(?:,|;|→)\s*(?:and\s+)?|\s+(?:and|then)\s+",
+                                        seq[1] or seq[2], flags=re.I)]
+    if len(items) < 3 or any(not x or len(x.split()) > 9 for x in items):
+        return []
+    opening = re.search(r"\b(?:begin|start|open) (?:with|in|at|on) ([^.!?]+)", text[:seq.start()], re.I)
+    if opening and items[0].lower() not in opening[1].lower():
+        items.insert(0, opening[1])
+    ending = re.search(r"\b(?:end|finish|close|conclude) (?:with|on|by) ([^.!?]+)", text[seq.end():], re.I)
+    frames = round(seconds * 24)
+    budget = frames - (min(48, frames // 10) if ending else 0)
+    if budget < 48 * len(items):
+        return []
+    plan = [(round(i * budget / len(items)), item) for i, item in enumerate(items)]
+    if ending:
+        plan.append((budget, "Final reveal in the last location: " + ending[1]))
+    return [(f"{frame / 24:.4f}".rstrip("0").rstrip(".") + "s:", item)
+            for frame, item in plan]
+
+
+def _ng8_era_schedule(schedule, plan):
+    rows = schedule.splitlines()
+    if len(rows) != len(plan):
+        raise ValueError(f"NG8 era plan expected {len(plan)} cues, got {len(rows)}. Retry without cache.")
+    result = []
+    for (label, _), row in zip(plan, rows):
+        action = re.sub(r"^(?:\d+(?:\.\d+)?s:|\[[\d.]+s-[\d.]+s\])\s*", "", row)
+        if not action.partition("||")[0].strip() or re.search(r"\[shot\b", action, re.I) and result:
+            raise ValueError("NG8 era plan needs one continuous take and one action per cue.")
+        result.append(label + " " + action)
+    return "\n".join(result)
+
+
 def _ng8_auto_timeline(prompt):
     """Conservative scene-change detection. A moving camera alone is insufficient."""
     t = " ".join(prompt.lower().split())
@@ -921,6 +965,12 @@ class NG8OpenWebUI:
         reason = _ng8_auto_timeline(user_prompt) if timeline_mode == "Auto" else ""
         eligible = window_count > 1 and not _multi and shot_mode != "Multiple Shots"
         persistent = eligible and (timeline_mode == "Persistent" or bool(reason))
+        era_plan = (_ng8_era_plan(user_prompt, seconds)
+                    if eligible and not manual and not bypass and timeline_mode != "Actions" else [])
+        if era_plan:
+            persistent = True
+            reason = "ordered era plan"
+            print("[NG8] Era plan:", " | ".join(t + " " + a for t, a in era_plan))
         selected = "Persistent" if persistent else "Actions"
         if not eligible:
             selected = "single window" if window_count == 1 else "independent shots"
@@ -951,6 +1001,8 @@ class NG8OpenWebUI:
                 text = scene.strip() + "\n\n" + schedule
                 print("[NG8] Grouped shots:", len(_labels))
 
+            elif era_plan:
+                schedule = _ng8_era_schedule(schedule, era_plan)
             elif not bypass and window_count > 1:
 
                 rows = schedule.splitlines()
@@ -1128,7 +1180,16 @@ class NG8OpenWebUI:
             )
 
 
-        if window_count > 1 and not manual and not _multi:
+        if era_plan:
+            system_prompt += (
+                "\nMandatory chronological plan. Write an untimed paragraph of invariant visual style "
+                "and camera behavior, then the two audio fields. Use exactly one timed line per entry "
+                "below, with [Shot 1] only on the first timed line. Expand each entry into a distinct "
+                "celebration or activity appropriate to the user's theme. Keep each era in its own "
+                "slot until the next label. No additional eras, cuts or epilogue. Keep a final camera "
+                "tilt grounded in its location. Never turn a view of the sky into space travel unless requested.\n"
+                + "\n".join(t + " " + a for t, a in era_plan))
+        elif window_count > 1 and not manual and not _multi:
 
             system_prompt += (
                 "\nFor this render use these exact cue "
@@ -1165,6 +1226,15 @@ class NG8OpenWebUI:
                 "explicitly timed or gradual transformations, continuous movement within a scene, "
                 "character entrances, gestures, speech, or NONE. Keep user-supplied fields intact."
             )
+        if era_plan:
+            system_prompt += (
+                "\nFor this plan include people, key props and ongoing activity in each lasting state. "
+                "Mark only brief changes of environment, never the opening or final tilt. "
+                "Preserve the subject of the final reveal in the last state.")
+        elif persistent and not manual and reason in ("time progression", "multiple periods"):
+            system_prompt += (
+                "\nAllocate the total duration evenly across the requested eras first. Spend extra "
+                "labels on ongoing activity in the same era. Reserve only the final label for a closing reveal.")
         if system_prompt.strip():
             messages.append({"role": "system", "content": system_prompt})
         content = user_prompt
